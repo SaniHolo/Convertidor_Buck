@@ -1,0 +1,318 @@
+// =====================================================================
+// ESP32 Buck Charger: Sensado Bat (GPIO 34) + Panel FV (GPIO 35)
+// PWM: GPIO 21 (200 kHz) | Reles: PV GPIO 26, BAT GPIO 27
+// Comandos Serie (115200):
+//   "si" / "start"      -> confirma iniciar rampa desde Paso 3
+//   "next"              -> avanza manualmente entre 40% -> 35% -> 25%
+//   "stop" / "0"        -> corte inmediato (duty 0% y reles OFF)
+//   "clear"             -> limpia error, abre reles y vuelve a Paso 1
+//   "reset" / "restart" -> reinicia TODO desde cero
+// =====================================================================
+
+const uint8_t  PWM_PIN         = 21;
+const uint32_t PWM_FREQ        = 200000;
+const uint8_t  PWM_RES_BITS    = 8;      // 0..255
+const uint32_t MAX_RAW_DUTY    = (1UL << PWM_RES_BITS) - 1;
+
+// Pines ADC1
+const uint8_t  VSENSE_BAT_PIN  = 34;
+const uint8_t  VSENSE_PV_PIN   = 35;
+
+// Pines de control de reles (ajusta RELE_ACTIVO_EN_ALTO si tu modulo es active-low)
+const uint8_t  RELE_PV_PIN     = 26;
+const uint8_t  RELE_BAT_PIN    = 27;
+const bool     RELE_ACTIVO_EN_ALTO = true;
+
+// Divisores resistivos (R1 + R2) / R2
+const float    DIVIDER_RATIO_BAT = 4.3611f; // Calibrado con multimetro
+const float    DIVIDER_RATIO_PV  = 11.0f;   // 100k / 10k para panel 0-25 V
+const float    V_REF_ADC         = 3.3f;
+const uint32_t ADC_MAX_COUNTS    = 4095;
+
+// Umbrales de verificacion
+const float    PV_MIN_OK         = 9.5f;
+const float    PV_MAX_OK         = 26.5f;
+const float    BAT_MIN_OK        = 4.50f;
+const float    BAT_MAX_OK        = 7.80f;
+
+// Soft-start
+const uint32_t SOFT_START_INTERVAL_MS = 15;
+const uint8_t  SOFT_START_STEP_RAW    = 2;
+const uint32_t TELEMETRY_INTERVAL_MS  = 500;
+const uint32_t DWELL_PASO_MS        = 3000;
+
+enum EstadoProtocolo {
+  PASO_1_PANEL_EN_LINEA,
+  PASO_2_BATERIA_CONECTADA,
+  PASO_3_ESPERAR_CONFIRMACION,
+  PASO_4_RAMPA_0_A_10,
+  PASO_4_RAMPA_10_A_20,
+  PASO_4_RAMPA_20_A_30,
+  PASO_4_ETAPA_BOOST_40,
+  PASO_4_ETAPA_ABSORCION_35,
+  PASO_4_ETAPA_FLOTACION_25,
+  PASO_5_ANOMALIA_STOP
+};
+
+EstadoProtocolo estadoActual = PASO_1_PANEL_EN_LINEA;
+const char*     motivoFalla  = "OK";
+
+uint32_t currentRawDuty = 0;
+uint32_t targetRawDuty  = 0;
+uint32_t lastRampMs     = 0;
+uint32_t lastTelemMs    = 0;
+uint32_t enterStateMs   = 0;
+bool     promptEnviado  = false;
+bool     relePvEstado   = false;
+bool     releBatEstado  = false;
+
+void escribirRele(uint8_t pin, bool encendido) {
+  uint8_t nivel = RELE_ACTIVO_EN_ALTO ? (encendido ? HIGH : LOW)
+                                       : (encendido ? LOW : HIGH);
+  digitalWrite(pin, nivel);
+}
+
+void setReles(bool pvOn, bool batOn) {
+  relePvEstado  = pvOn;
+  releBatEstado = batOn;
+  escribirRele(RELE_PV_PIN, relePvEstado);
+  escribirRele(RELE_BAT_PIN, releBatEstado);
+}
+
+uint32_t pctToRaw(float pct) {
+  if (pct <= 0.0f) return 0;
+  if (pct > 90.0f) pct = 90.0f;
+  return (uint32_t)((pct / 100.0f) * MAX_RAW_DUTY);
+}
+
+void limpiarErroresYReiniciarDesdeCero(const char* aviso) {
+  targetRawDuty = 0;
+  currentRawDuty = 0;
+  ledcWrite(PWM_PIN, 0);
+  setReles(false, false);
+  motivoFalla = "OK";
+  promptEnviado = false;
+  estadoActual = PASO_1_PANEL_EN_LINEA;
+  enterStateMs = millis();
+  Serial.print(F("[RESET TOTAL] "));
+  Serial.print(aviso);
+  Serial.println(F(" -> Duty 0%, reles OFF, volviendo a Paso 1."));
+}
+
+void setDutyInmediatoCero(const char* motivo) {
+  targetRawDuty = 0;
+  currentRawDuty = 0;
+  ledcWrite(PWM_PIN, 0);
+  setReles(false, false);
+  motivoFalla = motivo;
+  estadoActual = PASO_5_ANOMALIA_STOP;
+  Serial.print(F("[PASO 5 - ANOMALIA] Duty -> 0%, reles OFF | Motivo: "));
+  Serial.print(motivo);
+  Serial.println(F(" (envia 'reset' o 'clear' para reintentar)"));
+}
+
+void setObjetivoPct(float pct) {
+  targetRawDuty = pctToRaw(pct);
+}
+
+float leerPromedioAdc(uint8_t pin, float ratio) {
+  const uint8_t RAFAGA = 16;
+  long acc = 0;
+  for (uint8_t i = 0; i < RAFAGA; i++) {
+    acc += analogRead(pin);
+  }
+  float rawProm = acc / (float)RAFAGA;
+  return (rawProm / (float)ADC_MAX_COUNTS) * V_REF_ADC * ratio;
+}
+
+void cambiarEstado(EstadoProtocolo nuevo) {
+  estadoActual = nuevo;
+  enterStateMs = millis();
+  promptEnviado = false;
+}
+
+void handleSerial() {
+  if (Serial.available() <= 0) return;
+  String cmd = Serial.readStringUntil('\n');
+  cmd.trim();
+  cmd.toLowerCase();
+  if (cmd.length() == 0) return;
+
+  if (cmd == "reset" || cmd == "restart" || cmd == "cero") {
+    limpiarErroresYReiniciarDesdeCero("Comando de reinicio total");
+    return;
+  }
+
+  if (cmd == "clear" || cmd == "clr") {
+    limpiarErroresYReiniciarDesdeCero("Errores borrados por comando clear");
+    return;
+  }
+
+  if (cmd == "stop" || cmd == "0") {
+    setDutyInmediatoCero("Comando STOP manual");
+    return;
+  }
+
+  if (estadoActual == PASO_3_ESPERAR_CONFIRMACION &&
+      (cmd == "si" || cmd == "s" || cmd == "start" || cmd == "ok")) {
+    Serial.println(F("[PASO 3] Confirmado. Reles PV y BAT activos; rampa 0 -> 10%."));
+    setReles(true, true);
+    setObjetivoPct(10.0f);
+    cambiarEstado(PASO_4_RAMPA_0_A_10);
+    return;
+  }
+
+  if (cmd == "next" || cmd == "n") {
+    if (estadoActual == PASO_4_ETAPA_BOOST_40) {
+      setObjetivoPct(35.0f);
+      cambiarEstado(PASO_4_ETAPA_ABSORCION_35);
+    } else if (estadoActual == PASO_4_ETAPA_ABSORCION_35) {
+      setObjetivoPct(25.0f);
+      cambiarEstado(PASO_4_ETAPA_FLOTACION_25);
+    }
+  }
+}
+
+void actualizarSoftStart(uint32_t now) {
+  if (estadoActual == PASO_5_ANOMALIA_STOP) {
+    ledcWrite(PWM_PIN, 0);
+    currentRawDuty = 0;
+    return;
+  }
+  if (currentRawDuty == targetRawDuty) return;
+  if (now - lastRampMs < SOFT_START_INTERVAL_MS) return;
+  lastRampMs = now;
+
+  if (currentRawDuty < targetRawDuty) {
+    uint32_t nextDuty = currentRawDuty + SOFT_START_STEP_RAW;
+    if (nextDuty > targetRawDuty) nextDuty = targetRawDuty;
+    currentRawDuty = nextDuty;
+  } else {
+    uint32_t stepDown = SOFT_START_STEP_RAW * 2;
+    currentRawDuty = (currentRawDuty <= targetRawDuty + stepDown)
+                       ? targetRawDuty
+                       : (currentRawDuty - stepDown);
+  }
+  ledcWrite(PWM_PIN, currentRawDuty);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  pinMode(PWM_PIN, OUTPUT);
+  digitalWrite(PWM_PIN, LOW);
+
+  pinMode(RELE_PV_PIN, OUTPUT);
+  pinMode(RELE_BAT_PIN, OUTPUT);
+  setReles(false, false);
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(VSENSE_BAT_PIN, ADC_11db);
+  analogSetPinAttenuation(VSENSE_PV_PIN, ADC_11db);
+
+  if (!ledcAttach(PWM_PIN, PWM_FREQ, PWM_RES_BITS)) {
+    Serial.println(F("Error LEDC GPIO 21"));
+    while (true) delay(1000);
+  }
+
+  ledcWrite(PWM_PIN, 0);
+  enterStateMs = millis();
+  Serial.println(F("=== Protocolo Buck FV + Reles (PWM=21, Bat=34, PV=35, R_PV=26, R_BAT=27) ==="));
+}
+
+void loop() {
+  handleSerial();
+  uint32_t now = millis();
+
+  float vPv  = leerPromedioAdc(VSENSE_PV_PIN, DIVIDER_RATIO_PV);
+  float vBat = leerPromedioAdc(VSENSE_BAT_PIN, DIVIDER_RATIO_BAT);
+
+  bool pvOk  = (vPv >= PV_MIN_OK && vPv <= PV_MAX_OK);
+  bool batOk = (vBat >= BAT_MIN_OK && vBat <= BAT_MAX_OK);
+
+  if (estadoActual >= PASO_4_RAMPA_0_A_10 && estadoActual < PASO_5_ANOMALIA_STOP) {
+    if (!pvOk)  { setDutyInmediatoCero("Panel FV fuera de rango"); }
+    if (!batOk) { setDutyInmediatoCero("Bateria desconectada o fuera de rango"); }
+  }
+
+  switch (estadoActual) {
+    case PASO_1_PANEL_EN_LINEA:
+      targetRawDuty = 0;
+      setReles(false, false);
+      if (pvOk) {
+        Serial.println(F("[PASO 1 OK] Panel FV en linea -> activando rele PV."));
+        setReles(true, false);
+        cambiarEstado(PASO_2_BATERIA_CONECTADA);
+      }
+      break;
+
+    case PASO_2_BATERIA_CONECTADA:
+      targetRawDuty = 0;
+      if (!pvOk) {
+        setReles(false, false);
+        cambiarEstado(PASO_1_PANEL_EN_LINEA);
+      } else if (batOk) {
+        Serial.println(F("[PASO 2 OK] Bateria conectada -> activando rele BAT."));
+        setReles(true, true);
+        cambiarEstado(PASO_3_ESPERAR_CONFIRMACION);
+      }
+      break;
+
+    case PASO_3_ESPERAR_CONFIRMACION:
+      targetRawDuty = 0;
+      if (!promptEnviado) {
+        promptEnviado = true;
+        Serial.println(F("[PASO 3] Desea empezar con el duty? Escribe 'si' para iniciar."));
+      }
+      break;
+
+    case PASO_4_RAMPA_0_A_10:
+      if (currentRawDuty == targetRawDuty && (now - enterStateMs >= DWELL_PASO_MS)) {
+        Serial.println(F("[PASO 4] 10% OK -> subiendo a 20%."));
+        setObjetivoPct(20.0f);
+        cambiarEstado(PASO_4_RAMPA_10_A_20);
+      }
+      break;
+
+    case PASO_4_RAMPA_10_A_20:
+      if (currentRawDuty == targetRawDuty && (now - enterStateMs >= DWELL_PASO_MS)) {
+        Serial.println(F("[PASO 4] 20% OK -> subiendo a 30%."));
+        setObjetivoPct(30.0f);
+        cambiarEstado(PASO_4_RAMPA_20_A_30);
+      }
+      break;
+
+    case PASO_4_RAMPA_20_A_30:
+      if (currentRawDuty == targetRawDuty && (now - enterStateMs >= DWELL_PASO_MS)) {
+        Serial.println(F("[PASO 4] 30% OK -> Etapa Boost/Bulk 40%."));
+        setObjetivoPct(40.0f);
+        cambiarEstado(PASO_4_ETAPA_BOOST_40);
+      }
+      break;
+
+    case PASO_4_ETAPA_BOOST_40:
+      break;
+
+    case PASO_4_ETAPA_ABSORCION_35:
+      break;
+
+    case PASO_4_ETAPA_FLOTACION_25:
+      break;
+
+    case PASO_5_ANOMALIA_STOP:
+      targetRawDuty = 0;
+      setReles(false, false);
+      break;
+  }
+
+  actualizarSoftStart(now);
+
+  if (now - lastTelemMs >= TELEMETRY_INTERVAL_MS) {
+    lastTelemMs = now;
+    float dutyPct = (currentRawDuty * 100.0f) / (float)MAX_RAW_DUTY;
+    Serial.printf("Est:%d | PV:%.2fV(R:%d) | BAT:%.2fV(R:%d) | Duty:%.1f%% | %s\n",
+                  (int)estadoActual, vPv, relePvEstado ? 1 : 0,
+                  vBat, releBatEstado ? 1 : 0, dutyPct, motivoFalla);
+  }
+}
