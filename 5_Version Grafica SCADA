@@ -1,0 +1,576 @@
+// =====================================================================
+// ESP32 Buck FV Controller + SoftAP Web SCADA Grafico (SVG Animado)
+// IP por defecto: http://192.168.4.1
+// PWM: GPIO 21 (200 kHz) | ADC: BAT GPIO 34, PV GPIO 35
+// Reles: PV GPIO 26, BAT GPIO 27
+// =====================================================================
+
+#include <WiFi.h>
+#include <WebServer.h>
+
+// --- Wi-Fi SoftAP ---
+const char* AP_SSID = "QhipLabs-Buck-6V";
+const char* AP_PASS = "12345678"; // Minimo 8 caracteres
+
+WebServer server(80);
+
+// --- Hardware ---
+const uint8_t  PWM_PIN        = 21;
+const uint32_t PWM_FREQ       = 200000;
+const uint8_t  PWM_RES_BITS   = 8; // 0..255
+const uint32_t MAX_RAW_DUTY   = (1UL << PWM_RES_BITS) - 1;
+
+const uint8_t  VSENSE_BAT_PIN = 34;
+const uint8_t  VSENSE_PV_PIN  = 35;
+
+const uint8_t  RELE_PV_PIN    = 26;
+const uint8_t  RELE_BAT_PIN   = 27;
+const bool     RELE_ACTIVO_EN_ALTO = true;
+
+// --- Calibracion ADC ---
+float          DIVIDER_RATIO_BAT = 4.3611f;
+float          DIVIDER_RATIO_PV  = 11.8530f;
+const float    V_REF_ADC         = 3.3f;
+const uint32_t ADC_MAX_COUNTS    = 4095;
+
+// --- Umbrales ---
+float          PV_MIN_OK         = 9.5f;
+float          PV_MAX_OK         = 26.5f;
+float          BAT_MIN_OK        = 4.50f;
+float          BAT_MAX_OK        = 7.80f;
+
+// --- Soft-Start y tiempos ---
+const uint32_t SOFT_START_INTERVAL_MS = 15;
+const uint8_t  SOFT_START_STEP_RAW    = 2;
+const uint32_t VERIFY_DWELL_MS        = 1500;
+const uint32_t STEP_DWELL_MS          = 2500;
+
+enum ModoControl { MODO_MANUAL = 0, MODO_AUTO = 1 };
+enum FaseAuto {
+  AUTO_IDLE = 0,
+  AUTO_PV_ON_VERIF,
+  AUTO_BAT_ON_VERIF,
+  AUTO_RAMP_10,
+  AUTO_RAMP_20,
+  AUTO_RAMP_30,
+  AUTO_BULK_40,
+  AUTO_ABS_35,
+  AUTO_FLOAT_25,
+  AUTO_FALLA
+};
+
+ModoControl modoActual = MODO_MANUAL;
+FaseAuto    faseAuto   = AUTO_IDLE;
+String      estadoTexto = "LISTO (MANUAL)";
+
+bool     relePvOn  = false;
+bool     releBatOn = false;
+uint32_t currentRawDuty = 0;
+uint32_t targetRawDuty  = 0;
+uint32_t lastRampMs     = 0;
+uint32_t phaseStartMs   = 0;
+
+float vPvActual  = 0.0f;
+float vBatActual = 0.0f;
+
+uint32_t pctToRaw(float pct) {
+  if (pct <= 0.0f) return 0;
+  if (pct > 85.0f) pct = 85.0f;
+  return (uint32_t)((pct / 100.0f) * MAX_RAW_DUTY);
+}
+
+float rawToPct(uint32_t raw) {
+  return (raw * 100.0f) / (float)MAX_RAW_DUTY;
+}
+
+void escribirRele(uint8_t pin, bool on) {
+  uint8_t lvl = RELE_ACTIVO_EN_ALTO ? (on ? HIGH : LOW) : (on ? LOW : HIGH);
+  digitalWrite(pin, lvl);
+}
+
+void aplicarReles(bool pv, bool bat) {
+  relePvOn  = pv;
+  releBatOn = bat;
+  escribirRele(RELE_PV_PIN, relePvOn);
+  escribirRele(RELE_BAT_PIN, releBatOn);
+}
+
+void corteEmergencia(const char* motivo) {
+  targetRawDuty  = 0;
+  currentRawDuty = 0;
+  ledcWrite(PWM_PIN, 0);
+  aplicarReles(false, false);
+  faseAuto = AUTO_FALLA;
+  estadoTexto = String("FALLA: ") + motivo;
+}
+
+void resetDesdeCero() {
+  modoActual = MODO_MANUAL;
+  faseAuto = AUTO_IDLE;
+  targetRawDuty = 0;
+  currentRawDuty = 0;
+  ledcWrite(PWM_PIN, 0);
+  aplicarReles(false, false);
+  estadoTexto = "RESET OK (0% / RELES OFF)";
+}
+
+float leerAdc(uint8_t pin, float ratio) {
+  const int N = 16;
+  long acc = 0;
+  for (int i = 0; i < N; i++) acc += analogRead(pin);
+  return ((acc / (float)N) / (float)ADC_MAX_COUNTS) * V_REF_ADC * ratio;
+}
+
+void actualizarSoftStart(uint32_t now) {
+  if (currentRawDuty == targetRawDuty) return;
+  if (now - lastRampMs < SOFT_START_INTERVAL_MS) return;
+  lastRampMs = now;
+
+  if (currentRawDuty < targetRawDuty) {
+    uint32_t nxt = currentRawDuty + SOFT_START_STEP_RAW;
+    currentRawDuty = (nxt > targetRawDuty) ? targetRawDuty : nxt;
+  } else {
+    uint32_t stepDown = SOFT_START_STEP_RAW * 2;
+    currentRawDuty = (currentRawDuty <= targetRawDuty + stepDown)
+                       ? targetRawDuty
+                       : (currentRawDuty - stepDown);
+  }
+  ledcWrite(PWM_PIN, currentRawDuty);
+}
+
+void actualizarMaquinaAuto(uint32_t now) {
+  if (modoActual != MODO_AUTO) return;
+
+  bool pvOk  = (vPvActual >= PV_MIN_OK && vPvActual <= PV_MAX_OK);
+  bool batOk = (vBatActual >= BAT_MIN_OK && vBatActual <= BAT_MAX_OK);
+
+  if (faseAuto >= AUTO_BAT_ON_VERIF && faseAuto < AUTO_FALLA && !pvOk) {
+    corteEmergencia("Panel FV fuera de rango");
+    return;
+  }
+  if (faseAuto >= AUTO_RAMP_10 && faseAuto < AUTO_FALLA && !batOk) {
+    corteEmergencia("Bateria desconectada o fuera de rango");
+    return;
+  }
+
+  switch (faseAuto) {
+    case AUTO_PV_ON_VERIF:
+      targetRawDuty = 0;
+      aplicarReles(true, false);
+      estadoTexto = "AUTO 1/5: Rele PV ON, verificando V_PV...";
+      if (pvOk && (now - phaseStartMs >= VERIFY_DWELL_MS)) {
+        aplicarReles(true, true);
+        faseAuto = AUTO_BAT_ON_VERIF;
+        phaseStartMs = now;
+      }
+      break;
+
+    case AUTO_BAT_ON_VERIF:
+      targetRawDuty = 0;
+      aplicarReles(true, true);
+      estadoTexto = "AUTO 2/5: Rele BAT ON, verificando V_BAT...";
+      if (batOk && (now - phaseStartMs >= VERIFY_DWELL_MS)) {
+        targetRawDuty = pctToRaw(10.0f);
+        faseAuto = AUTO_RAMP_10;
+        phaseStartMs = now;
+      }
+      break;
+
+    case AUTO_RAMP_10:
+      estadoTexto = "AUTO 3/5: Rampa -> 10% (~30 mA)";
+      if (currentRawDuty == targetRawDuty && (now - phaseStartMs >= STEP_DWELL_MS)) {
+        targetRawDuty = pctToRaw(20.0f);
+        faseAuto = AUTO_RAMP_20;
+        phaseStartMs = now;
+      }
+      break;
+
+    case AUTO_RAMP_20:
+      estadoTexto = "AUTO 3/5: Rampa -> 20%";
+      if (currentRawDuty == targetRawDuty && (now - phaseStartMs >= STEP_DWELL_MS)) {
+        targetRawDuty = pctToRaw(30.0f);
+        faseAuto = AUTO_RAMP_30;
+        phaseStartMs = now;
+      }
+      break;
+
+    case AUTO_RAMP_30:
+      estadoTexto = "AUTO 3/5: Rango optimo 30% -> 40%";
+      if (currentRawDuty == targetRawDuty && (now - phaseStartMs >= STEP_DWELL_MS)) {
+        targetRawDuty = pctToRaw(40.0f);
+        faseAuto = AUTO_BULK_40;
+        phaseStartMs = now;
+      }
+      break;
+
+    case AUTO_BULK_40:
+      estadoTexto = "AUTO 4/5: Etapa Bulk/Boost (40%)";
+      break;
+
+    case AUTO_ABS_35:
+      estadoTexto = "AUTO 4/5: Etapa Absorcion (35%)";
+      break;
+
+    case AUTO_FLOAT_25:
+      estadoTexto = "AUTO 4/5: Etapa Flotacion (25%)";
+      break;
+
+    default:
+      break;
+  }
+}
+
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QhipLabs Buck SCADA</title>
+<style>
+  body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:16px}
+  .wrap{max-width:900px;margin:auto;display:grid;gap:14px}
+  .card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px}
+  .kpi{background:#0f172a;border-radius:10px;padding:12px}
+  .kpi small{color:#94a3b8;display:block}
+  .kpi b{font-size:1.4rem;color:#38bdf8}
+  button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:10px 14px;font-weight:600;cursor:pointer}
+  button.warn{background:#d97706}
+  button.stop{background:#dc2626}
+  button.ok{background:#059669}
+  button.sec{background:#475569}
+  .row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  input[type=range]{width:220px}
+  .status{padding:10px 12px;border-radius:8px;background:#0f172a;border-left:4px solid #38bdf8;font-weight:600}
+  .scada-box{background:#0b1220;border:1px solid #334155;border-radius:10px;padding:10px;overflow-x:auto}
+  svg{width:100%;height:auto;display:block;min-width:600px}
+  @keyframes flowDash { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
+  .wire-off { stroke:#334155; stroke-width:4; fill:none; }
+  .wire-live { stroke:#38bdf8; stroke-width:4; fill:none; }
+  .wire-flow-pv { stroke:#facc15; stroke-width:5; fill:none; stroke-dasharray:8 4; animation:flowDash .55s linear infinite; }
+  .wire-flow-bat { stroke:#10b981; stroke-width:5; fill:none; stroke-dasharray:8 4; animation:flowDash .45s linear infinite; }
+  .txt-sm{font-size:12px;fill:#94a3b8;font-weight:600;text-anchor:middle}
+  .txt-val{font-size:14px;fill:#f8fafc;font-weight:700;text-anchor:middle}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h2>Control Buck FV 6V — ESP32 AP</h2>
+    <div id="status" class="status">Conectando...</div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0">Diagrama de Flujo de Potencia</h3>
+    <div class="scada-box">
+      <svg viewBox="0 0 760 220" xmlns="http://www.w3.org/2000/svg">
+        <!-- Sol indicador PV -->
+        <g id="sunGroup" opacity="0.25">
+          <circle cx="42" cy="36" r="13" fill="#facc15"/>
+          <g stroke="#facc15" stroke-width="2.5" stroke-linecap="round">
+            <line x1="42" y1="14" x2="42" y2="19"/><line x1="42" y1="53" x2="42" y2="58"/>
+            <line x1="20" y1="36" x2="25" y2="36"/><line x1="59" y1="36" x2="64" y2="36"/>
+            <line x1="26" y1="20" x2="30" y2="24"/><line x1="54" y1="48" x2="58" y2="52"/>
+            <line x1="58" y1="20" x2="54" y2="24"/><line x1="30" y1="48" x2="26" y2="52"/>
+          </g>
+        </g>
+
+        <!-- Panel Solar -->
+        <rect id="pvFrame" x="30" y="64" width="110" height="82" rx="8" fill="#1e293b" stroke="#475569" stroke-width="3"/>
+        <g id="pvCells" stroke="#0f172a" stroke-width="2" fill="#334155">
+          <rect x="38" y="72" width="29" height="20" rx="2"/><rect x="70" y="72" width="29" height="20" rx="2"/><rect x="102" y="72" width="30" height="20" rx="2"/>
+          <rect x="38" y="95" width="29" height="20" rx="2"/><rect x="70" y="95" width="29" height="20" rx="2"/><rect x="102" y="95" width="30" height="20" rx="2"/>
+          <rect x="38" y="118" width="29" height="20" rx="2"/><rect x="70" y="118" width="29" height="20" rx="2"/><rect x="102" y="118" width="30" height="20" rx="2"/>
+        </g>
+        <text x="85" y="168" class="txt-val" id="svgPvV">0.00 V</text>
+        <text x="85" y="186" class="txt-sm" id="svgPvSt">SIN PANEL</text>
+
+        <!-- Cable Panel -> Rele PV -->
+        <line id="wirePvIn" x1="140" y1="105" x2="178" y2="105" class="wire-off"/>
+
+        <!-- Rele PV -->
+        <rect x="172" y="68" width="76" height="74" rx="8" fill="#0f172a" stroke="#334155" stroke-width="2"/>
+        <text x="210" y="84" class="txt-sm">RELE PV</text>
+        <circle cx="186" cy="105" r="4" fill="#94a3b8"/>
+        <circle cx="234" cy="105" r="4" fill="#94a3b8"/>
+        <line id="swPv" x1="186" y1="105" x2="230" y2="88" stroke="#ef4444" stroke-width="4" stroke-linecap="round"/>
+        <text x="210" y="132" class="txt-sm" id="svgRpvSt">OFF</text>
+
+        <!-- Cable Rele PV -> Buck -->
+        <line id="wirePvBuck" x1="248" y1="105" x2="305" y2="105" class="wire-off"/>
+
+        <!-- Convertidor Buck -->
+        <rect id="buckBox" x="305" y="60" width="150" height="90" rx="10" fill="#1e293b" stroke="#475569" stroke-width="3"/>
+        <text x="380" y="83" class="txt-sm" style="fill:#cbd5e1">BUCK 200 kHz</text>
+        <!-- Onda PWM -->
+        <polyline id="pwmWave" points="325,118 338,118 338,96 358,96 358,118 375,118 375,96 395,96 395,118 412,118 412,96 435,96"
+                  fill="none" stroke="#475569" stroke-width="3" stroke-linejoin="round"/>
+        <text x="380" y="138" class="txt-val" id="svgDuty">Duty: 0.0%</text>
+        <text x="380" y="172" class="txt-sm" id="svgBuckSt">INACTIVO</text>
+
+        <!-- Cable Buck -> Rele BAT -->
+        <line id="wireBuckBat" x1="455" y1="105" x2="512" y2="105" class="wire-off"/>
+
+        <!-- Rele BAT -->
+        <rect x="512" y="68" width="76" height="74" rx="8" fill="#0f172a" stroke="#334155" stroke-width="2"/>
+        <text x="550" y="84" class="txt-sm">RELE BAT</text>
+        <circle cx="526" cy="105" r="4" fill="#94a3b8"/>
+        <circle cx="574" cy="105" r="4" fill="#94a3b8"/>
+        <line id="swBat" x1="526" y1="105" x2="570" y2="88" stroke="#ef4444" stroke-width="4" stroke-linecap="round"/>
+        <text x="550" y="132" class="txt-sm" id="svgRbatSt">OFF</text>
+
+        <!-- Cable Rele BAT -> Bateria -->
+        <line id="wireBatOut" x1="588" y1="105" x2="624" y2="105" class="wire-off"/>
+
+        <!-- Bateria 6V -->
+        <rect x="642" y="54" width="18" height="10" rx="2" fill="#94a3b8"/>
+        <rect x="692" y="54" width="18" height="10" rx="2" fill="#ef4444"/>
+        <rect id="batFrame" x="624" y="64" width="106" height="82" rx="8" fill="#0f172a" stroke="#475569" stroke-width="3"/>
+        <rect id="batFill" x="630" y="70" width="0" height="70" rx="4" fill="#10b981"/>
+        <!-- Rayo de carga -->
+        <polygon id="batBolt" points="682,76 664,108 677,108 671,134 692,100 679,100" fill="#fde047" stroke="#0f172a" stroke-width="1.5" opacity="0"/>
+        <text x="677" y="168" class="txt-val" id="svgBatV">0.00 V</text>
+        <text x="677" y="186" class="txt-sm" id="svgBatSt">DESCONECTADA</text>
+      </svg>
+    </div>
+  </div>
+
+  <div class="card grid">
+    <div class="kpi"><small>Panel FV (GPIO 35)</small><b id="vPv">-- V</b></div>
+    <div class="kpi"><small>Bateria (GPIO 34)</small><b id="vBat">-- V</b></div>
+    <div class="kpi"><small>Duty Actual</small><b id="dutyCur">--%</b></div>
+    <div class="kpi"><small>Duty Objetivo</small><b id="dutyTgt">--%</b></div>
+  </div>
+
+  <div class="card">
+    <h3>Reles Manuales</h3>
+    <div class="row">
+      <button id="btnPv" onclick="api('/api/rele?ch=pv&state=toggle')">Rele PV: --</button>
+      <button id="btnBat" onclick="api('/api/rele?ch=bat&state=toggle')">Rele BAT: --</button>
+      <button class="sec" onclick="api('/api/rele?ch=all&state=off')">Apagar Ambos</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Modo Automatico Secuencial</h3>
+    <div class="row">
+      <button class="ok" onclick="api('/api/auto/start')">Iniciar Auto (PV -> BAT -> 0..40%)</button>
+      <button class="warn" onclick="api('/api/auto/stage?s=abs')">Absorcion (35%)</button>
+      <button class="sec" onclick="api('/api/auto/stage?s=float')">Flotacion (25%)</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Modo Manual (Soft-Start)</h3>
+    <div class="row">
+      <input id="rng" type="range" min="0" max="85" value="0" oninput="lbl.textContent=this.value+'%'">
+      <span id="lbl">0%</span>
+      <button onclick="setDuty()">Aplicar Duty</button>
+      <button class="stop" onclick="api('/api/stop')">STOP (0%)</button>
+      <button class="sec" onclick="api('/api/reset')">RESET CERO</button>
+    </div>
+  </div>
+</div>
+<script>
+async function api(url){
+  await fetch(url);
+  poll();
+}
+function setDuty(){
+  api('/api/duty?pct=' + document.getElementById('rng').value);
+}
+function updateGraphic(d){
+  const pvFlowing = d.pvOk && d.relePv && d.dutyCur > 0.1;
+  const batCharging = pvFlowing && d.releBat && d.batOk;
+
+  // Panel FV
+  sunGroup.setAttribute('opacity', d.pvOk ? '1' : '0.2');
+  pvFrame.setAttribute('stroke', d.pvOk ? '#38bdf8' : '#475569');
+  pvCells.setAttribute('fill', d.pvOk ? '#0369a1' : '#334155');
+  svgPvV.textContent = d.vPv.toFixed(2) + ' V';
+  svgPvSt.textContent = pvFlowing ? 'ENVIANDO ENERGIA' : (d.pvOk ? 'CONECTADO' : 'SIN PANEL');
+  svgPvSt.style.fill = pvFlowing ? '#facc15' : (d.pvOk ? '#38bdf8' : '#94a3b8');
+
+  // Rele PV
+  swPv.setAttribute('y2', d.relePv ? '105' : '86');
+  swPv.setAttribute('stroke', d.relePv ? '#10b981' : '#ef4444');
+  svgRpvSt.textContent = d.relePv ? 'CERRADO (ON)' : 'ABIERTO (OFF)';
+  svgRpvSt.style.fill = d.relePv ? '#10b981' : '#ef4444';
+
+  // Cables lado PV
+  wirePvIn.setAttribute('class', pvFlowing ? 'wire-flow-pv' : (d.pvOk ? 'wire-live' : 'wire-off'));
+  wirePvBuck.setAttribute('class', pvFlowing ? 'wire-flow-pv' : ((d.pvOk && d.relePv) ? 'wire-live' : 'wire-off'));
+
+  // Convertidor Buck
+  const buckOn = d.dutyCur > 0.1;
+  buckBox.setAttribute('stroke', buckOn ? '#38bdf8' : '#475569');
+  pwmWave.setAttribute('stroke', buckOn ? '#38bdf8' : '#475569');
+  svgDuty.textContent = 'Duty: ' + d.dutyCur.toFixed(1) + '%';
+  svgBuckSt.textContent = buckOn ? 'CONMUTANDO' : 'EN ESPERA';
+  svgBuckSt.style.fill = buckOn ? '#38bdf8' : '#94a3b8';
+
+  // Rele BAT
+  swBat.setAttribute('y2', d.releBat ? '105' : '86');
+  swBat.setAttribute('stroke', d.releBat ? '#10b981' : '#ef4444');
+  svgRbatSt.textContent = d.releBat ? 'CERRADO (ON)' : 'ABIERTO (OFF)';
+  svgRbatSt.style.fill = d.releBat ? '#10b981' : '#ef4444';
+
+  // Cables lado Bateria
+  wireBuckBat.setAttribute('class', batCharging ? 'wire-flow-bat' : ((buckOn && d.relePv) ? 'wire-live' : 'wire-off'));
+  wireBatOut.setAttribute('class', batCharging ? 'wire-flow-bat' : ((d.batOk && d.releBat) ? 'wire-live' : 'wire-off'));
+
+  // Bateria 6V
+  const soc = Math.max(0, Math.min(1, (d.vBat - 5.4) / (7.2 - 5.4)));
+  const fillW = d.batOk ? Math.max(8, Math.round(soc * 94)) : 0;
+  batFill.setAttribute('width', fillW);
+  batFill.setAttribute('fill', batCharging ? '#10b981' : (d.batOk ? '#38bdf8' : '#ef4444'));
+  batFrame.setAttribute('stroke', batCharging ? '#10b981' : (d.batOk ? '#38bdf8' : '#ef4444'));
+  batBolt.setAttribute('opacity', batCharging ? '1' : '0');
+  svgBatV.textContent = d.vBat.toFixed(2) + ' V';
+  svgBatSt.textContent = batCharging ? 'CARGANDO' : (d.batOk ? 'CONECTADA' : 'DESCONECTADA');
+  svgBatSt.style.fill = batCharging ? '#10b981' : (d.batOk ? '#38bdf8' : '#ef4444');
+}
+async function poll(){
+  const r = await fetch('/api/status');
+  const d = await r.json();
+  vPv.textContent = d.vPv.toFixed(2) + ' V';
+  vBat.textContent = d.vBat.toFixed(2) + ' V';
+  dutyCur.textContent = d.dutyCur.toFixed(1) + '%';
+  dutyTgt.textContent = d.dutyTgt.toFixed(1) + '%';
+  status.textContent = d.modo + ' | ' + d.estado;
+  btnPv.textContent = 'Rele PV: ' + (d.relePv ? 'ON' : 'OFF');
+  btnBat.textContent = 'Rele BAT: ' + (d.releBat ? 'ON' : 'OFF');
+  btnPv.className = d.relePv ? 'ok' : 'sec';
+  btnBat.className = d.releBat ? 'ok' : 'sec';
+  updateGraphic(d);
+}
+setInterval(poll, 600);
+poll();
+</script>
+</body>
+</html>
+)rawliteral";
+
+void setupRoutes() {
+  server.on("/", []() { server.send_P(200, "text/html", INDEX_HTML); });
+
+  server.on("/api/status", []() {
+    bool pvOk  = (vPvActual >= PV_MIN_OK && vPvActual <= PV_MAX_OK);
+    bool batOk = (vBatActual >= BAT_MIN_OK && vBatActual <= BAT_MAX_OK);
+
+    String json = "{";
+    json += "\"modo\":\"" + String(modoActual == MODO_AUTO ? "AUTO" : "MANUAL") + "\",";
+    json += "\"estado\":\"" + estadoTexto + "\",";
+    json += "\"vPv\":" + String(vPvActual, 2) + ",";
+    json += "\"vBat\":" + String(vBatActual, 2) + ",";
+    json += "\"pvOk\":" + String(pvOk ? "true" : "false") + ",";
+    json += "\"batOk\":" + String(batOk ? "true" : "false") + ",";
+    json += "\"dutyCur\":" + String(rawToPct(currentRawDuty), 1) + ",";
+    json += "\"dutyTgt\":" + String(rawToPct(targetRawDuty), 1) + ",";
+    json += "\"relePv\":" + String(relePvOn ? "true" : "false") + ",";
+    json += "\"releBat\":" + String(releBatOn ? "true" : "false");
+    json += "}";
+    server.send(200, "application/json", json);
+  });
+
+  server.on("/api/rele", []() {
+    modoActual = MODO_MANUAL;
+    String ch = server.arg("ch");
+    String st = server.arg("state");
+    if (ch == "pv") {
+      aplicarReles(st == "toggle" ? !relePvOn : (st == "on"), releBatOn);
+    } else if (ch == "bat") {
+      aplicarReles(relePvOn, st == "toggle" ? !releBatOn : (st == "on"));
+    } else if (ch == "all" && st == "off") {
+      targetRawDuty = 0;
+      aplicarReles(false, false);
+    }
+    estadoTexto = "MANUAL (Reles ajustados)";
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/api/duty", []() {
+    modoActual = MODO_MANUAL;
+    float pct = server.arg("pct").toFloat();
+    targetRawDuty = pctToRaw(pct);
+    estadoTexto = "MANUAL (Rampa a " + String(rawToPct(targetRawDuty), 1) + "%)";
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/api/auto/start", []() {
+    modoActual = MODO_AUTO;
+    targetRawDuty = 0;
+    aplicarReles(true, false);
+    faseAuto = AUTO_PV_ON_VERIF;
+    phaseStartMs = millis();
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/api/auto/stage", []() {
+    modoActual = MODO_AUTO;
+    String s = server.arg("s");
+    if (s == "abs") {
+      targetRawDuty = pctToRaw(35.0f);
+      faseAuto = AUTO_ABS_35;
+    } else if (s == "float") {
+      targetRawDuty = pctToRaw(25.0f);
+      faseAuto = AUTO_FLOAT_25;
+    }
+    phaseStartMs = millis();
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/api/stop", []() {
+    modoActual = MODO_MANUAL;
+    targetRawDuty = 0;
+    currentRawDuty = 0;
+    ledcWrite(PWM_PIN, 0);
+    estadoTexto = "STOP (Duty 0%)";
+    server.send(200, "text/plain", "OK");
+  });
+
+  server.on("/api/reset", []() {
+    resetDesdeCero();
+    server.send(200, "text/plain", "OK");
+  });
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PWM_PIN, OUTPUT);
+  digitalWrite(PWM_PIN, LOW);
+  pinMode(RELE_PV_PIN, OUTPUT);
+  pinMode(RELE_BAT_PIN, OUTPUT);
+  aplicarReles(false, false);
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(VSENSE_BAT_PIN, ADC_11db);
+  analogSetPinAttenuation(VSENSE_PV_PIN, ADC_11db);
+
+  ledcAttach(PWM_PIN, PWM_FREQ, PWM_RES_BITS);
+  ledcWrite(PWM_PIN, 0);
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  Serial.print("AP IP: ");
+  Serial.println(WiFi.softAPIP()); // 192.168.4.1
+
+  setupRoutes();
+  server.begin();
+}
+
+void loop() {
+  server.handleClient();
+  uint32_t now = millis();
+
+  static uint32_t lastAdcMs = 0;
+  if (now - lastAdcMs >= 250) {
+    lastAdcMs = now;
+    vPvActual  = leerAdc(VSENSE_PV_PIN, DIVIDER_RATIO_PV);
+    vBatActual = leerAdc(VSENSE_BAT_PIN, DIVIDER_RATIO_BAT);
+  }
+
+  actualizarMaquinaAuto(now);
+  actualizarSoftStart(now);
+}
