@@ -1,0 +1,163 @@
+// Generador PWM 200 kHz con Arranque Suave (Soft-Start) para ESP32-WROOM
+// Salida PWM: GPIO 21 (LEDC)
+// Sensado ADC: GPIO 34 (analogRead directo)
+// Monitor Serie (115200 baud):
+//   - Escribe un numero (ej. 45) para fijar el duty objetivo en % (0..85)
+//   - Escribe "stop" o "0" para corte inmediato a 0%
+
+const uint8_t  PWM_PIN         = 21;
+const uint32_t PWM_FREQ        = 200000; // 200 kHz
+const uint8_t  PWM_RES_BITS    = 8;      // 0..255
+const uint32_t MAX_RAW_DUTY    = (1UL << PWM_RES_BITS) - 1;
+const uint8_t  MAX_DUTY_PCT    = 85;     // Tope de seguridad para pruebas
+
+// Parametros del arranque suave (no bloqueante)
+const uint32_t SOFT_START_INTERVAL_MS = 15; // Cada cuanto avanza un paso
+const uint8_t  SOFT_START_STEP_RAW    = 2;  // Incremento por paso (0..255)
+
+// Opcional: lazo simple de voltaje por ADC (desactivado hasta calibrar divisor)
+const bool     USE_ADC_VOLTAGE_LOOP = false;
+const uint8_t  VSENSE_PIN           = 34;      // ADC1 (evita conflictos con Wi-Fi)
+const float    DIVIDER_RATIO        = 4.0f;    // Ej: 30k/(10k+30k) -> V_out = V_adc * 4
+const float    V_TARGET             = 7.20f;   // Carga ciclica bateria 6V
+const uint32_t LOOP_INTERVAL_MS     = 20;
+const uint32_t ADC_PRINT_INTERVAL_MS = 500;
+
+uint32_t currentRawDuty = 0;
+uint32_t targetRawDuty  = 0;
+uint32_t lastRampMs     = 0;
+uint32_t lastLoopMs     = 0;
+uint32_t lastAdcPrintMs = 0;
+
+uint32_t percentToRaw(int pct) {
+  if (pct <= 0) return 0;
+  if (pct > MAX_DUTY_PCT) pct = MAX_DUTY_PCT;
+  return (uint32_t)((pct * MAX_RAW_DUTY) / 100UL);
+}
+
+void applyDuty(uint32_t raw) {
+  if (raw > MAX_RAW_DUTY) raw = MAX_RAW_DUTY;
+  currentRawDuty = raw;
+  ledcWrite(PWM_PIN, currentRawDuty);
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+
+  pinMode(PWM_PIN, OUTPUT);
+  digitalWrite(PWM_PIN, LOW);
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(VSENSE_PIN, ADC_11db);
+
+  if (!ledcAttach(PWM_PIN, PWM_FREQ, PWM_RES_BITS)) {
+    Serial.println(F("Error al iniciar LEDC en GPIO 21"));
+    while (true) delay(1000);
+  }
+
+  applyDuty(0);
+  targetRawDuty = 0;
+
+  Serial.println(F("=== ESP32 200 kHz + Soft-Start listo (GPIO 21) ==="));
+  Serial.println(F("Envia duty objetivo (0..85) o 'stop'. Arranca en 0%."));
+}
+
+void handleSerial() {
+  if (Serial.available() <= 0) return;
+
+  String line = Serial.readStringUntil('\n');
+  line.trim();
+  line.toLowerCase();
+
+  if (line.length() == 0) return;
+
+  if (line == "stop" || line == "off") {
+    targetRawDuty = 0;
+    applyDuty(0); // Corte inmediato sin rampa
+    Serial.println(F("CORTE INMEDIATO -> Duty 0%"));
+    return;
+  }
+
+  int pct = line.toInt();
+  if (pct == 0 && line != "0") return;
+
+  if (pct < 0) pct = 0;
+  if (pct > MAX_DUTY_PCT) {
+    pct = MAX_DUTY_PCT;
+    Serial.print(F("Limitado por seguridad a "));
+    Serial.print(MAX_DUTY_PCT);
+    Serial.println(F("%"));
+  }
+
+  targetRawDuty = percentToRaw(pct);
+  float pctReal = (targetRawDuty * 100.0f) / (float)MAX_RAW_DUTY;
+  Serial.print(F("Objetivo soft-start: "));
+  Serial.print(pctReal, 1);
+  Serial.println(F("%"));
+}
+
+float readOutputVoltage() {
+  const int samples = 16;
+  uint32_t acc = 0;
+  for (int i = 0; i < samples; i++) {
+    acc += analogReadMilliVolts(VSENSE_PIN); // Calibrado de fabrica en ESP32
+  }
+  float vAdc = (acc / (float)samples) / 1000.0f;
+  return vAdc * DIVIDER_RATIO;
+}
+
+void loop() {
+  handleSerial();
+
+  uint32_t now = millis();
+
+  if (USE_ADC_VOLTAGE_LOOP) {
+    if (now - lastLoopMs >= LOOP_INTERVAL_MS) {
+      lastLoopMs = now;
+      float vOut = readOutputVoltage();
+      float err = V_TARGET - vOut;
+
+      // Paso proporcional suave (evita oscilaciones bruscas)
+      int deltaRaw = (int)(err * 6.0f);
+      if (deltaRaw > 4)  deltaRaw = 4;
+      if (deltaRaw < -6) deltaRaw = -6;
+
+      long nextTarget = (long)targetRawDuty + deltaRaw;
+      uint32_t maxAllowed = percentToRaw(MAX_DUTY_PCT);
+      if (nextTarget < 0) nextTarget = 0;
+      if ((uint32_t)nextTarget > maxAllowed) nextTarget = maxAllowed;
+      targetRawDuty = (uint32_t)nextTarget;
+    }
+  }
+
+  // Rampa de arranque suave (sube escalonado; baja un poco mas rapido)
+  if (currentRawDuty != targetRawDuty && (now - lastRampMs >= SOFT_START_INTERVAL_MS)) {
+    lastRampMs = now;
+
+    if (currentRawDuty < targetRawDuty) {
+      uint32_t nextDuty = currentRawDuty + SOFT_START_STEP_RAW;
+      if (nextDuty > targetRawDuty) nextDuty = targetRawDuty;
+      applyDuty(nextDuty);
+    } else {
+      uint32_t stepDown = SOFT_START_STEP_RAW * 2;
+      if (currentRawDuty <= targetRawDuty + stepDown) {
+        applyDuty(targetRawDuty);
+      } else {
+        applyDuty(currentRawDuty - stepDown);
+      }
+    }
+  }
+
+  // Lectura directa del ADC en GPIO 34 sin tocar el PWM
+  if (now - lastAdcPrintMs >= ADC_PRINT_INTERVAL_MS) {
+    lastAdcPrintMs = now;
+    int rawAdc = analogRead(VSENSE_PIN);
+    float pctActual = (currentRawDuty * 100.0f) / (float)MAX_RAW_DUTY;
+    Serial.print(F("ADC34: "));
+    Serial.print(rawAdc);
+    Serial.print(F(" | Duty: "));
+    Serial.print(pctActual, 1);
+    Serial.println(F("%"));
+  }
+}
